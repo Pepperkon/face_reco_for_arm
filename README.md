@@ -95,6 +95,21 @@ gcc -O2 -fopenmp -DNEON_MOCK -I. tests/test_conv1x1.c -lm -o test_conv1x1
 ./test_conv1x1        # expected: 320/320 cases passed
 ```
 
+#### Preprocessing tests (channel order & face alignment)
+`tests/test_preprocess.c` checks that YuNet gets BGR planes, SFace gets RGB planes (as in OpenCV) and that the Kabsch-Umeyama alignment recovers known transforms. No model files needed; build it once per engine source:
+```bash
+gcc -O2 -fopenmp -I. tests/test_preprocess.c -lm -o test_preprocess                          # main.c
+gcc -O2 -fopenmp -I. -DTEST_FACE_ENGINE tests/test_preprocess.c -lm -o test_preprocess_lib   # face_engine.c
+./test_preprocess && ./test_preprocess_lib   # expected: 11/11 checks passed (twice)
+```
+
+#### SFace parity test against OpenCV
+`tests/test_sface_parity.py` compares embeddings from `libfacereco` with OpenCV's `FaceRecognizerSF` on the same images. Needs the ONNX models (`cd src && python download_model.py`), `opencv-python`, and the compiled shared library:
+```bash
+python tests/test_sface_parity.py dataset/raw/roberto.jpg dataset/raw/roberto3.jpg
+# expected: cos(C, OpenCV) >= 0.9 and higher than cos(C, OpenCV with swapped R/B)
+```
+
 #### Windows (PowerShell with MinGW / GCC)
 ```powershell
 # 1. Compile with OpenMP and Release optimizations

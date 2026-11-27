@@ -1356,9 +1356,9 @@ static Tensor align_crop_face(const unsigned char *src_img, const int img_w, con
 
             const size_t out_idx = v * out_w + u;
 
-            aligned.data[0 * plane_size + out_idx] = bl;
+            aligned.data[0 * plane_size + out_idx] = r;
             aligned.data[1 * plane_size + out_idx] = g;
-            aligned.data[2 * plane_size + out_idx] = r;
+            aligned.data[2 * plane_size + out_idx] = bl;
         }
     }
     return aligned;
