@@ -99,6 +99,7 @@ def main():
         cv_emb, cv_swapped = opencv_embeddings(detector, recognizer, path)
         if c_emb is None or cv_emb is None:
             print(f"[SKIP] {path}: no face detected (C engine: {c_emb is not None}, OpenCV: {cv_emb is not None})")
+            failed += 1
             continue
 
         cos_ok = float(np.dot(c_emb, cv_emb))
