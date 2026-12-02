@@ -95,6 +95,25 @@ gcc -O2 -fopenmp -DNEON_MOCK -I. tests/test_conv1x1.c -lm -o test_conv1x1
 ./test_conv1x1        # expected: 320/320 cases passed
 ```
 
+#### C tests and main/library parity
+Build with CMake and run `ctest --test-dir build --output-on-failure` to test preprocessing
+and the mocked NEON path in both implementations. From the repository root, run
+`build/test_main_parity <image>` (on Windows, `build\test_main_parity.exe <image>`)
+with a face image to compare the standalone pipeline and the shared library, including
+face counts, boxes, confidence and all 128 embedding values. The test fails if no
+face is detected. Models and their weights must be present in `models/`.
+
+To compare YuNet detections and SFace embeddings with OpenCV, install `numpy` and
+`opencv-python`, obtain the ONNX models listed above, then run:
+
+```powershell
+python tests\test_sface_parity.py --library build\libfacereco.dll --dll-dir <mingw-bin> <face-image>
+```
+
+On Linux use `python3 tests/test_sface_parity.py --library build/libfacereco.so <face-image>`
+without `--dll-dir`. You can supply multiple images; every image must contain a detected
+face. The detector reference uses the same 640x640 nearest-neighbor resize as the C engine.
+
 #### Windows (PowerShell with MinGW / GCC)
 ```powershell
 # 1. Compile with OpenMP and Release optimizations

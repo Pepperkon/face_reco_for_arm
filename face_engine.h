@@ -19,7 +19,7 @@ typedef struct {
 
 typedef struct {
     int count;
-    int error_code; // 0 = OK, -1 = engine not ready, -2 = JPEG/PNG decoding error
+    int error_code; // 0 = OK, -1 = engine not ready, -2 = decoding error, -3 = allocation error
     CDetectedFace *faces;
 } CInferenceResult;
 

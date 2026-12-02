@@ -1,9 +1,13 @@
 // Compares conv_1x1_arm_neon (with mocked NEON) against conv_1x1_x86.
 // Build from repo root:
 //   gcc -O2 -fopenmp -DNEON_MOCK -I. tests/test_conv1x1.c -lm -o test_conv1x1
+#ifdef TEST_FACE_ENGINE
+#include "../face_engine.c"
+#else
 #define main engine_main
 #include "../main.c"
 #undef main
+#endif
 
 static float rand_float(void) {
     return (float) rand() / (float) RAND_MAX * 2.0f - 1.0f;

@@ -9,6 +9,17 @@
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+
+#if defined(NEON_MOCK)
+    #include "tests/neon_mock.h"
+    #define USE_NEON_OPTIMIZATION 1
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    #include <arm_neon.h>
+    #define USE_NEON_OPTIMIZATION 1
+#else
+    #define USE_NEON_OPTIMIZATION 0
+#endif
+
 #include <stdbool.h>
 #ifndef nullptr
 #define nullptr NULL
@@ -137,10 +148,13 @@ static void free_tensor(Tensor *t) {
     }
     t->batch = t->channel = t->height = t->width = 0;
 }
-
 // ===============================
 
-// ===================> LAYER TYPES <==========================
+
+
+
+
+// ===================> LAYERS <==========================
 
 // ===========> RELU <============
 // lets do this in place
@@ -269,7 +283,7 @@ static Tensor maxPool(const Tensor *t, uint32_t pool_size, uint32_t stride) {
 // ===============================
 
 // ==========> RESIZE <===========
-// yunet resize is asymmetric and algorithm is nearest neigbour with floor variant so first we make new tensor,
+// yunet resize is asymmetric and algorithm is nearest neighbour with floor variant so first we make new tensor,
 // and for every pixel we do simple operation old_tensor_id = floor(new_tensor_index/ scale)
 // resize for channel and batches are left 1:1 hopefully...
 // ===============================
@@ -304,14 +318,14 @@ static Tensor resize_nn_asymmetric(const Tensor *t, const uint32_t new_width, co
 // ===============================
 
 // ===========> PRelu <===========
-static Tensor PRelu(Tensor *t, const Float_vector* slope ) {
+static Tensor PRelu(Tensor *t, const Float_vector *slope) {
     const size_t planeSize = t->height * t->width;
     for (uint32_t b = 0; b < t->batch; ++b) {
         for (uint32_t c = 0; c < t->channel; ++c) {
             float s = slope->data[c];
             float *ptr = t->data + (b * t->channel + c) * planeSize;
             for (size_t i = 0; i < planeSize; ++i) {
-                if (ptr[i]<0.0f) ptr[i] *= s;
+                if (ptr[i] < 0.0f) ptr[i] *= s;
             }
         }
     }
@@ -320,20 +334,21 @@ static Tensor PRelu(Tensor *t, const Float_vector* slope ) {
     t->batch = t->channel = t->height = t->width = 0;
     return res;
 }
+
 // ===============================
 // ========> GEMM <==============
 // GEMM: out[i] = bias[i] + sum_j(weight[i*in + j] * input[j])
 // weight shape: [out_features, in_features], np. [128, 50176]
-static Tensor GEMM(const Tensor *t, const Tensor *weight, const Float_vector *bias ) {
+static Tensor GEMM(const Tensor *t, const Tensor *weight, const Float_vector *bias) {
     const uint32_t out_features = weight->batch;
     const uint32_t in_features = weight->channel;
     Tensor res = create_Tensor(1, out_features, 1, 1);
 #pragma omp parallel for
-    for (uint32_t i = 0; i<out_features; ++i) {
-        const float* w_row = weight->data + i*in_features;
+    for (uint32_t i = 0; i < out_features; ++i) {
+        const float *w_row = weight->data + i * in_features;
         float sum = bias && bias->data ? bias->data[i] : 0.0f;
-        for (uint32_t j = 0; j<in_features; ++j) {
-            sum += w_row[j]*t->data[j];
+        for (uint32_t j = 0; j < in_features; ++j) {
+            sum += w_row[j] * t->data[j];
         }
         res.data[i] = sum;
     }
@@ -344,116 +359,259 @@ static Tensor GEMM(const Tensor *t, const Tensor *weight, const Float_vector *bi
 // =======> Flatten <=============
 // N,C,H,W -> N, C*H*W, 1, 1
 static Tensor flatten(Tensor *t) {
-    const uint32_t flat_size = t->channel*t->height*t->width;
+    const uint32_t flat_size = t->channel * t->height * t->width;
     Tensor res;
     res.batch = t->batch;
     res.channel = flat_size;
     res.height = 1;
     res.width = 1;
-    res.data=t->data;
+    res.data = t->data;
     t->data = nullptr;
     t->batch = t->channel = t->height = t->width = 0;
     return res;
 }
+
 // ===============================
 
 // =========> subtract Scalar <==========
 static Tensor sub_scalar(Tensor *t, const float sub) {
     const size_t total_elements = (size_t) t->batch * t->channel * t->height * t->width;
     for (size_t i = 0; i < total_elements; ++i) {
-        t->data[i]-=sub;
+        t->data[i] -= sub;
     }
     const Tensor res = *t;
     t->data = nullptr;
     t->batch = t->channel = t->height = t->width = 0;
     return res;
 }
+
 // ===============================
 
 // ========> multiply scalar <===========
-static Tensor mul_scalar(Tensor *t,const float mul) {
+static Tensor mul_scalar(Tensor *t, const float mul) {
     const size_t total_elements = (size_t) t->batch * t->channel * t->height * t->width;
     for (size_t i = 0; i < total_elements; ++i) {
-        t->data[i]*=mul;
+        t->data[i] *= mul;
     }
     const Tensor res = *t;
     t->data = nullptr;
     t->batch = t->channel = t->height = t->width = 0;
     return res;
 }
+
 // ===============================
 
 // ==========> CONV <=============
-//classical conv
-// out size formula is same for height and width O= floor((I-K+2P)/S) + 1, where I is input size, K is kernel size,
-// p is padding and S is Stride
-//  filter tensor params are [C_out, C_in, K_h, K_w] - c_out is number of channels on out tensor and C_in is channels _in
-static Tensor conv(const Tensor *input, const Tensor *filter_tensor, const Float_vector *bias, const uint32_t stride,
-                   const uint32_t padding, bool apply_relu) {
-    //more clean names
+
+static Tensor conv_1x1_x86(const Tensor *input, const Tensor *filter_tensor, const Float_vector *bias,
+    const uint32_t stride, bool apply_relu) {
     const uint32_t out_channels = filter_tensor->batch; // number of filters
     const uint32_t in_channels = filter_tensor->channel; // filter Z coordinate
-    const uint32_t kernel_h = filter_tensor->height; // filter Y coordinate
-    const uint32_t kernel_w = filter_tensor->width; // filter X coordinate
-
     if (input->channel != in_channels) {
-        fprintf(stderr, "CRITICAL ERROR: Input channels (%u) do not match weight in_channels (%u)!\n", input->channel,
-                in_channels);
+        fprintf(stderr, "CRITICAL ERROR: 1x1 conv channel mismatch (%u vs %u)\n", input->channel, in_channels);
         exit(1);
     }
-
-    const uint32_t out_h = (input->height - kernel_h + 2 * padding) / stride + 1;
-    const uint32_t out_w = (input->width - kernel_w + 2 * padding) / stride + 1;
+    const uint32_t out_h = (input->height - 1) / stride + 1;
+    const uint32_t out_w = (input->width - 1) / stride + 1;
     const Tensor out = create_Tensor(input->batch, out_channels, out_h, out_w);
 
     const size_t out_channel_size = (size_t) out_h * out_w;
     const size_t input_channel_size = input->height * input->width;
 
     for (uint32_t b = 0; b < input->batch; ++b) {
+        const float *in_b = input->data + b * in_channels * input_channel_size;
 #pragma omp parallel for
         for (uint32_t c = 0; c < out_channels; ++c) {
             float *out_c_pointer = out.data + b * out_channels * out_channel_size + c * out_channel_size;
             const float bias_val = bias != NULL && bias->size > c ? bias->data[c] : 0.0f;
-            const float *filter_pointer = filter_tensor->data + c * in_channels * kernel_h * kernel_w;
-
+            const float *filter_pointer = filter_tensor->data + c * in_channels;
             for (uint32_t y = 0; y < out_h; ++y) {
                 for (uint32_t x = 0; x < out_w; ++x) {
                     float sum = bias_val;
-                    const float *weight_pointer = filter_pointer;
-                    // we go through every filter tensor and tensor has parameters [ic,kh,kw] b in filter tensor is numvber of tensors
-                    for (uint32_t ic = 0; ic < in_channels; ++ic) {
-                        const float *input_channel_ptr =
-                                input->data + b * in_channels * input_channel_size + (ic * input_channel_size);
-                        for (uint32_t ky = 0; ky < kernel_h; ++ky) {
-                            //if padding we skip (do not bother multiplying with 0)
-                            const int32_t in_y = (y * stride) + ky - padding;
-                            if (in_y < 0 || in_y >= (int32_t) input->height) {
-                                weight_pointer += kernel_w;
-                                continue;
-                            }
-                            for (uint32_t kx = 0; kx < kernel_w; ++kx) {
-                                const int32_t in_x = (x * stride) + kx - padding;
-                                //check if it is not padding (zeros)
-                                if (in_x >= 0 && in_x < (int32_t) input->width) {
-                                    const size_t in_idx = in_y * input->width + in_x;
-                                    sum += input_channel_ptr[in_idx] * *weight_pointer;
-                                }
-                                weight_pointer++;
-                            }
-                        }
+                    //pointer to value from input tensor
+                    size_t p = (size_t)  y*stride * input->width + x*stride;
+                    //go through every channel from input tensor
+                    for (uint32_t ci = 0; ci < in_channels; ++ci) {
+                        sum += filter_pointer[ci]* in_b[ci*input_channel_size + p];
                     }
-                    if (apply_relu && sum < 0.0f) {
-                        sum = 0.0f;
-                    }
-                    *out_c_pointer = sum;
-                    out_c_pointer++;
+                    if (apply_relu && sum < 0.0f) sum = 0.0f;
+                    out_c_pointer[y * out_w + x] = sum;
                 }
             }
         }
     }
     return out;
 }
+#if USE_NEON_OPTIMIZATION
+static void conv1x1_scalar(const float *in_b, const float *w, const uint32_t c_in, const size_t in_plane,
+                           const uint32_t in_w, const uint32_t out_w, const uint32_t stride,
+                           const float bias_val, const bool relu,
+                           float *out_plane, const size_t p_begin, const size_t p_end) {
+    for (size_t p = p_begin; p < p_end; ++p) {
+        const size_t src = (p / out_w) * stride * in_w + (p % out_w) * stride;
+        float sum = bias_val;
+        for (uint32_t ic = 0; ic < c_in; ++ic) sum += w[ic] * in_b[ic * in_plane + src];
+        out_plane[p] = relu && sum < 0.0f ? 0.0f : sum;
+    }
+}
+void conv1x1_arm_neon_block(const float *input_b, const float *weights,const float *biases,float* out_block, const bool apply_relu,
+    const uint32_t channels_in, const size_t channel_size, const size_t p) {
+   //saving 8 pixels on plane and 4 on channel parameterr (so 2 vectors on xy and 8vectors on xyz)
+    float32x4_t acc[4][2];
+    for (uint32_t i = 0; i < 4; ++i) {
+        //load biases (bias is per channel)
+        acc[i][0] = acc[i][1] =  vdupq_n_f32(biases[i]);
+    }
 
+    for (uint32_t c = 0; c < channels_in; ++c) {
+        const float32x4_t x0 = vld1q_f32(input_b + channel_size*c + p);
+        const float32x4_t x1 = vld1q_f32(input_b + channel_size*c + p + 4);
+        for (uint32_t i = 0; i < 4; ++i) {
+            //get kernel
+            const float w = weights[(size_t)i*channels_in+c];
+            // acc[i] += input*weight
+#if defined(__aarch64__)
+            acc[i][0] = vfmaq_n_f32(acc[i][0], x0, w);
+            acc[i][1] = vfmaq_n_f32(acc[i][1], x1, w);
+#else
+            acc[i][0] = vmlaq_n_f32(acc[i][0], x0, w);
+            acc[i][1] = vmlaq_n_f32(acc[i][1], x1, w);
+#endif
+        }
+    }
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int j = 0; j < 4; ++j) {
+        if (apply_relu) {
+            acc[j][0] = vmaxq_f32(acc[j][0], zero);
+            acc[j][1] = vmaxq_f32(acc[j][1], zero);
+        }
+        //save to tensor
+        vst1q_f32(out_block + j * channel_size + p, acc[j][0]);
+        vst1q_f32(out_block + j * channel_size + p + 4, acc[j][1]);
+    }
+}
+static Tensor conv_1x1_arm_neon(const Tensor *input, const Tensor *filter_tensor, const Float_vector *bias,
+    const uint32_t stride, const bool apply_relu) {
+    const uint32_t out_channels = filter_tensor->batch; // number of filters
+    const uint32_t in_channels = filter_tensor->channel; // filter Z coordinate
+    if (input->channel != in_channels) {
+        fprintf(stderr, "CRITICAL ERROR: 1x1 conv channel mismatch (%u vs %u)\n", input->channel, in_channels);
+        exit(1);
+    }
+
+    const uint32_t out_h = (input->height - 1) / stride + 1;
+    const uint32_t out_w = (input->width - 1) / stride + 1;
+    const Tensor out = create_Tensor(input->batch, out_channels, out_h, out_w);
+    const size_t out_channel_size = (size_t) out_h * out_w;
+    const size_t input_channel_size = input->height * input->width;
+    const uint32_t n_blocks = (out_channels+3)/4;
+
+    for (uint32_t b = 0; b < input->batch; ++b) {
+        const float *in_b = input->data + b * in_channels * input_channel_size;
+        float *out_b = out.data + b * out_channels * out_channel_size;
+#pragma omp parallel for schedule(static)
+        for (uint32_t block = 0; block < n_blocks; ++block) {
+            //check if it has 4 channels or these are leftovers
+            const uint32_t nof_channels = out_channels - block*4 <4 ? out_channels - block*4 : 4;
+            float biases[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t c = 0; c < nof_channels; ++c) {
+                biases[c]= bias != NULL && bias->size > c + block*4 ? bias->data[c + block*4] : 0.0f;
+            }
+            const float *weights = filter_tensor->data +  block*4 * in_channels;
+            float *out_block =out_b+ block*4 * out_channel_size;
+            uint32_t p = 0;
+            if (nof_channels == 4 && stride == 1) {
+                for (; p+8 <=out_channel_size; p+=8) {
+                    conv1x1_arm_neon_block(in_b,weights, biases,out_block,apply_relu,in_channels,out_channel_size,p);
+                }
+            }
+            //leftovers
+            for (uint32_t j = 0; j < nof_channels; ++j) {
+                conv1x1_scalar(in_b, weights + (size_t) j * in_channels, in_channels, input_channel_size, input->width, out_w, stride,
+                               biases[j], apply_relu, out_block + j * out_channel_size, p, out_channel_size);
+            }
+
+        }
+    }
+    return out;
+}
+#endif
+    // classical conv
+    // out size formula is same for height and width O= floor((I-K+2P)/S) + 1, where I is input size, K is kernel size,
+    // p is padding and S is Stride
+    // filter tensor params are [C_out, C_in, K_h, K_w] - c_out is number of channels on out tensor and C_in is channels _in
+    static Tensor conv(const Tensor *input, const Tensor *filter_tensor, const Float_vector *bias, const uint32_t stride,
+                       const uint32_t padding, bool apply_relu) {
+        if (filter_tensor->width == 1 && filter_tensor->height == 1 && padding == 0) {
+            #if USE_NEON_OPTIMIZATION
+            return conv_1x1_arm_neon(input,filter_tensor,bias,stride,apply_relu);
+            #else
+            return conv_1x1_x86(input,filter_tensor,bias,stride,apply_relu);
+            #endif
+        }
+        //more clean names
+        const uint32_t out_channels = filter_tensor->batch; // number of filters
+        const uint32_t in_channels = filter_tensor->channel; // filter Z coordinate
+        const uint32_t kernel_h = filter_tensor->height; // filter Y coordinate
+        const uint32_t kernel_w = filter_tensor->width; // filter X coordinate
+
+        if (input->channel != in_channels) {
+            fprintf(stderr, "CRITICAL ERROR: Input channels (%u) do not match weight in_channels (%u)!\n", input->channel,
+                    in_channels);
+            exit(1);
+        }
+
+        const uint32_t out_h = (input->height - kernel_h + 2 * padding) / stride + 1;
+        const uint32_t out_w = (input->width - kernel_w + 2 * padding) / stride + 1;
+        const Tensor out = create_Tensor(input->batch, out_channels, out_h, out_w);
+
+        const size_t out_channel_size = (size_t) out_h * out_w;
+        const size_t input_channel_size = input->height * input->width;
+
+        for (uint32_t b = 0; b < input->batch; ++b) {
+#pragma omp parallel for
+            for (uint32_t c = 0; c < out_channels; ++c) {
+                float *out_c_pointer = out.data + b * out_channels * out_channel_size + c * out_channel_size;
+                const float bias_val = bias != NULL && bias->size > c ? bias->data[c] : 0.0f;
+                const float *filter_pointer = filter_tensor->data + c * in_channels * kernel_h * kernel_w;
+
+                for (uint32_t y = 0; y < out_h; ++y) {
+                    for (uint32_t x = 0; x < out_w; ++x) {
+                        float sum = bias_val;
+                        const float *weight_pointer = filter_pointer;
+                        // we go through every filter tensor and tensor has parameters [ic,kh,kw] b in filter tensor is number of tensors
+                        for (uint32_t ic = 0; ic < in_channels; ++ic) {
+                            const float *input_channel_ptr =
+                                    input->data + b * in_channels * input_channel_size + (ic * input_channel_size);
+                            for (uint32_t ky = 0; ky < kernel_h; ++ky) {
+                                //if padding we skip (do not bother multiplying with 0)
+                                const int32_t in_y = (y * stride) + ky - padding;
+                                if (in_y < 0 || in_y >= (int32_t) input->height) {
+                                    weight_pointer += kernel_w;
+                                    continue;
+                                }
+                                for (uint32_t kx = 0; kx < kernel_w; ++kx) {
+                                    const int32_t in_x = (x * stride) + kx - padding;
+                                    //check if it is not padding (zeros)
+                                    if (in_x >= 0 && in_x < (int32_t) input->width) {
+                                        const size_t in_idx = in_y * input->width + in_x;
+                                        sum += input_channel_ptr[in_idx] * *weight_pointer;
+                                    }
+                                    weight_pointer++;
+                                }
+                            }
+                        }
+                        if (apply_relu && sum < 0.0f) {
+                            sum = 0.0f;
+                        }
+                        *out_c_pointer = sum;
+                        out_c_pointer++;
+                    }
+                }
+            }
+        }
+        return out;
+    }
 // ===============================
 
 // =======> DepthWise Conv <======
@@ -522,7 +680,6 @@ static Tensor depthwise_conv2D(const Tensor *input, const Tensor *filter_tensor,
     }
     return out;
 }
-
 // ===============================
 
 
@@ -611,9 +768,9 @@ static void free_network(Network *net) {
             net->layers[i].type == LAYER_GEMM) {
             free_tensor(&net->layers[i].weights);
             vec_free(&net->layers[i].bias);
-            } else if (net->layers[i].type == LAYER_PRELU) {
-                vec_free(&net->layers[i].bias);
-            }
+        } else if (net->layers[i].type == LAYER_PRELU) {
+            vec_free(&net->layers[i].bias);
+        }
     }
     if (net->layers) {
         free(net->layers);
@@ -622,7 +779,8 @@ static void free_network(Network *net) {
     net->num_layers = 0;
 }
 
-static Tensor load_weights(const char *filepath, const uint32_t n, const uint32_t c, const uint32_t h, const uint32_t w) {
+static Tensor load_weights(const char *filepath, const uint32_t n, const uint32_t c, const uint32_t h,
+                           const uint32_t w) {
     const Tensor t = create_Tensor(n, c, h, w);
     FILE *f = fopen(filepath, "rb");
     if (!f) {
@@ -794,7 +952,6 @@ static Network load_network(const char *cfg_path, const char *weights_dir) {
 }
 
 static NetworkOutputs forward_network(const Network *net, const Tensor *input) {
-    //potential optimization but for yunet it is only 2KB so it is ok i think
     Tensor *outputs = malloc(net->num_layers * sizeof(Tensor));
     if (!outputs) {
         fprintf(stderr, "CRITICAL ERROR: Memory allocation failed for outputs array\n");
@@ -848,7 +1005,7 @@ static NetworkOutputs forward_network(const Network *net, const Tensor *input) {
                 outputs[i] = flatten(in1);
                 break;
             case LAYER_GEMM:
-                outputs[i] = GEMM(in1, (Tensor*)&layer->weights, (Float_vector*)&layer->bias);
+                outputs[i] = GEMM(in1, (Tensor *) &layer->weights, (Float_vector *) &layer->bias);
                 break;
             case LAYER_SUB_SCALAR:
                 outputs[i] = sub_scalar(in1, layer->scalar_val);
@@ -942,7 +1099,7 @@ static void face_vec_free(FaceVector *v) {
     v->size = 0;
 }
 
-static const Tensor *find_output_tensor(const NetworkOutputs *outs, const char *name) {
+static Tensor *find_output_tensor(const NetworkOutputs *outs, const char *name) {
     for (size_t k = 0; k < outs->count; ++k) {
         if (strcmp(outs->outputs[k].name, name) == 0) {
             return &outs->outputs[k].tensor;
@@ -1029,8 +1186,8 @@ static void decode_yunet(const NetworkOutputs *outs, FaceVector *faces,
     }
 }
 
-// ============> NMS - leave only real faces with highest possibility <========
-//calculate how much lider's bounding box is in this b bounding box if more than threshold it is removed, if not it is other face
+// ============> NMS - leave only real faces with the highest possibility <========
+//calculate how much lider's bounding box is in this "b" bounding box if more than threshold it is removed, if not it is other face
 static float calculate_iou(const Face *a, const Face *b) {
     // get union area of 2 possible faces
     const float x1 = a->x > b->x ? a->x : b->x;
@@ -1198,9 +1355,9 @@ static Tensor align_crop_face(const unsigned char *src_img, const int img_w, con
 
             const size_t out_idx = v * out_w + u;
 
-            aligned.data[0 * plane_size + out_idx] = bl;
+            aligned.data[0 * plane_size + out_idx] = r;
             aligned.data[1 * plane_size + out_idx] = g;
-            aligned.data[2 * plane_size + out_idx] = r;
+            aligned.data[2 * plane_size + out_idx] = bl;
         }
     }
     return aligned;
@@ -1241,6 +1398,123 @@ static Tensor load_image_as_tensor(const char *filepath, const uint32_t target_w
     return resized;
 }
 
+static void draw_point(unsigned char *img, const int img_w, const int img_h, const int cx, const int cy,
+                       const int radius, const unsigned char r,
+                       const unsigned char g, const unsigned char b) {
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            if (dx * dx + dy * dy <= radius * radius) {
+                int px = cx + dx;
+                int py = cy + dy;
+                if (px >= 0 && px < img_w && py >= 0 && py < img_h) {
+                    const int idx = (py * img_w + px) * 3;
+                    img[idx + 0] = r;
+                    img[idx + 1] = g;
+                    img[idx + 2] = b;
+                }
+            }
+        }
+    }
+}
+
+static void draw_detections(const char *image_path, const FaceVector *faces, const char *output_path) {
+    int w, h, ch;
+    unsigned char *img = stbi_load(image_path, &w, &h, &ch, 3);
+    if (!img) {
+        char fallback[512];
+        snprintf(fallback, sizeof(fallback), "../%s", image_path);
+        img = stbi_load(fallback, &w, &h, &ch, 3);
+    }
+
+    if (!img) {
+        fprintf(stderr, "ERROR: Cannot open image '%s' to draw detections!\n", image_path);
+        return;
+    }
+
+    const float scale_x = (float) w / 640.0f;
+    const float scale_y = (float) h / 640.0f;
+
+    for (size_t i = 0; i < faces->size; ++i) {
+        const Face *f = &faces->faces[i];
+
+        const int rx = (int) (f->x * scale_x);
+        const int ry = (int) (f->y * scale_y);
+        const int rw = (int) (f->w * scale_x);
+        const int rh = (int) (f->h * scale_y);
+
+        const int x_min = rx < 0 ? 0 : rx;
+        const int y_min = ry < 0 ? 0 : ry;
+        const int x_max = rx + rw >= w ? w - 1 : rx + rw;
+        const int y_max = ry + rh >= h ? h - 1 : ry + rh;
+
+        // DRAW BOX
+        for (int y = y_min; y <= y_max; ++y) {
+            for (int x = x_min; x <= x_max; ++x) {
+                constexpr int thickness = 3;
+                if (x < rx + thickness || x > rx + rw - thickness ||
+                    y < ry + thickness || y > ry + rh - thickness) {
+                    const int idx = (y * w + x) * 3;
+                    img[idx + 0] = 0; // R
+                    img[idx + 1] = 255; // G
+                    img[idx + 2] = 0; // B
+                }
+            }
+        }
+
+        for (int k = 0; k < 5; ++k) {
+            const unsigned char colors[5][3] = {
+                {255, 0, 0},
+                {255, 0, 0},
+                {0, 120, 255},
+                {255, 255, 0},
+                {255, 255, 0}
+            };
+            const int lx = (int) (f->landmarks[k * 2 + 0] * scale_x);
+            const int ly = (int) (f->landmarks[k * 2 + 1] * scale_y);
+            draw_point(img, w, h, lx, ly, 4, colors[k][0], colors[k][1], colors[k][2]);
+        }
+    }
+
+    stbi_write_png(output_path, w, h, 3, img, w * 3);
+    printf("[+] Successfully saved annotated image to: %s\n", output_path);
+    stbi_image_free(img);
+}
+
+static void save_tensor_to_png(const Tensor *t, const char *filepath) {
+    const uint32_t w = t->width;
+    const uint32_t h = t->height;
+    const size_t plane_size = (size_t) w * h;
+
+    unsigned char *rgb_buf = (unsigned char *) malloc(plane_size * 3);
+    if (!rgb_buf) {
+        fprintf(stderr, "ERROR: Cannot allocate buffer for PNG export!\n");
+        return;
+    }
+
+    for (size_t i = 0; i < plane_size; ++i) {
+        const float b = t->data[0 * plane_size + i];
+        const float g = t->data[1 * plane_size + i];
+        const float r = t->data[2 * plane_size + i];
+
+        rgb_buf[i * 3 + 0] = (unsigned char) (r < 0.0f ? 0 : (r > 255.0f ? 255 : (int) roundf(r)));
+        rgb_buf[i * 3 + 1] = (unsigned char) (g < 0.0f ? 0 : (g > 255.0f ? 255 : (int) roundf(g)));
+        rgb_buf[i * 3 + 2] = (unsigned char) (b < 0.0f ? 0 : (b > 255.0f ? 255 : (int) roundf(b)));
+    }
+
+    if (stbi_write_png(filepath, (int) w, (int) h, 3, rgb_buf, (int) w * 3)) {
+        printf("[+] Successfully saved aligned face crop: '%s'\n", filepath);
+    } else {
+        char fallback[512];
+        snprintf(fallback, sizeof(fallback), "../%s", filepath);
+        if (stbi_write_png(fallback, (int) w, (int) h, 3, rgb_buf, (int) w * 3)) {
+            printf("[+] Successfully saved aligned face crop (fallback): '%s'\n", fallback);
+        } else {
+            fprintf(stderr, "ERROR: Failed to save aligned face PNG to '%s'\n", filepath);
+        }
+    }
+    free(rgb_buf);
+}
+
 static void l2_normalize(float *vec, const size_t n) {
     float sum_sq = 0.0f;
     for (size_t i = 0; i < n; ++i) {
@@ -1259,9 +1533,12 @@ static float cosine_similarity(const float *a, const float *b, const size_t n) {
     }
     return dot;
 }
+
 static bool extract_face_feature(const Network *sface_net, const Tensor *aligned_face, float out_vec[128]) {
-    Tensor input_face = create_Tensor(aligned_face->batch, aligned_face->channel, aligned_face->height, aligned_face->width);
-    const size_t bytes = (size_t)aligned_face->batch * aligned_face->channel * aligned_face->height * aligned_face->width * sizeof(float);
+    Tensor input_face = create_Tensor(aligned_face->batch, aligned_face->channel, aligned_face->height,
+                                      aligned_face->width);
+    const size_t bytes = (size_t) aligned_face->batch * aligned_face->channel * aligned_face->height * aligned_face->
+                         width * sizeof(float);
     memcpy(input_face.data, aligned_face->data, bytes);
 
     NetworkOutputs sface_outs = forward_network(sface_net, &input_face);
@@ -1279,6 +1556,7 @@ static bool extract_face_feature(const Network *sface_net, const Tensor *aligned
     free_network_outputs(&sface_outs);
     return true;
 }
+
 // input picture -> network forward (yunet)-> decoding -> nms -> face alignment
 #define SFACE_COSINE_THRESHOLD 0.363f
 
@@ -1321,8 +1599,13 @@ CInferenceResult process_image_memory(const unsigned char *img_bytes, int byte_l
 
     int orig_w = 0, orig_h = 0, channels = 0;
     // Decode image directly from memory buffer
+    if (!img_bytes || byte_len <= 0) {
+        result.error_code = -2;
+        return result;
+    }
     unsigned char *raw_data = stbi_load_from_memory(img_bytes, byte_len, &orig_w, &orig_h, &channels, 3);
     if (!raw_data || orig_w <= 0 || orig_h <= 0) {
+        stbi_image_free(raw_data);
         result.error_code = -2;
         return result;
     }
