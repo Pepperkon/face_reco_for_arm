@@ -119,7 +119,7 @@ class OpenCVBackend:
         if img is None:
             return []
         h, w = img.shape[:2]
-        scale = self.args.max_side / max(h, w)
+        scale = self.args.max_side / max(h, w) if self.args.max_side > 0 else 1.0
         if scale < 1.0:
             img = cv2.resize(img, (int(w * scale), int(h * scale)))
             h, w = img.shape[:2]
@@ -151,7 +151,7 @@ class FaceRecognitionBackend:
     def process(self, img_bytes):
         img = self.Image.open(io.BytesIO(img_bytes)).convert("RGB")
         w, h = img.size
-        scale = self.args.max_side / max(h, w)
+        scale = self.args.max_side / max(h, w) if self.args.max_side > 0 else 1.0
         if scale < 1.0:
             img = img.resize((int(w * scale), int(h * scale)))
         arr = np.asarray(img)
@@ -420,7 +420,8 @@ def main():
     r.add_argument("--warmup", type=int, default=2, help="warm-up passes over the first 3 images")
     r.add_argument("--score", type=float, default=0.6, help="detection score threshold")
     r.add_argument("--nms", type=float, default=0.3)
-    r.add_argument("--max-side", type=int, default=640, help="resize for opencv/face_recognition backends")
+    r.add_argument("--max-side", type=int, default=640, help="resize for opencv/face_recognition backends; "
+                   "0 = original resolution (the engine always gets the original image)")
     r.add_argument("--lib", help="path to libfacereco (engine backend)")
     r.set_defaults(func=run)
     p = sub.add_parser("report", help="markdown table from result files")
