@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="CidrCTestProjectState">
+    <ctestState>
+      <lineNumber testId="path:CMakeLists.txt test:conv1x1_neon_mock" value="28" />
+      <lineNumber testId="path:CMakeLists.txt test:preprocess_face_engine" value="40" />
+      <lineNumber testId="path:CMakeLists.txt test:preprocess_main" value="34" />
+    </ctestState>
+  </component>
+</project>

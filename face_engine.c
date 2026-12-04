@@ -22,6 +22,7 @@
 #endif
 
 #include <stdbool.h>
+#include "arena_plan.h"
 #ifndef nullptr
 #define nullptr NULL
 #endif
@@ -121,12 +122,23 @@ static size_t get_index_of_pixel(const Tensor* t, const uint32_t n, const uint32
         (size_t)c * (t->width * t->height) + (size_t)h * t->width + w;
 }
 
+// While forward_network runs, it sets this to the arena slot planned for the next layer's output.
+// The next create_Tensor then wraps that slot instead of calling malloc (every op creates exactly one output).
+static float* g_next_output_buffer = NULL;
+
 static Tensor create_Tensor(const uint32_t n, const uint32_t c, const uint32_t h, const uint32_t w) {
     Tensor t;
     t.batch = n;
     t.channel = c;
     t.height = h;
     t.width = w;
+
+    // arena memory is not zeroed, every op overwrites its whole output
+    if (g_next_output_buffer != NULL) {
+        t.data = g_next_output_buffer;
+        g_next_output_buffer = NULL;
+        return t;
+    }
 
     //initialize data as zeros
     const size_t numOfPixels = (size_t)n * c * h * w;
@@ -735,9 +747,29 @@ typedef struct {
     char out_name[32]; // e.g. "cls_8", "bbox_16", or ""
 } Layer;
 
+// Memory plan for one input shape: every layer output gets a fixed offset in a single arena.
+// Built by plan_memory (dry run), the arena is allocated once and reused by every forward pass.
+typedef enum {
+    PLACE_NEW_BLOCK, // op writes its result to a fresh block
+    PLACE_IN_PLACE, // elementwise/reshape op reuses the block of its (single-use) input
+    PLACE_COPY_THEN_IN_PLACE // in-place op, but input is shared/external: copy it into a new block first
+} Placement;
+
+typedef struct {
+    bool valid;
+    uint32_t input_shape[4];
+    float* arena;
+    size_t arena_floats;
+    size_t* offset; // per layer, in floats
+    size_t* block_size; // per layer, in floats (rounded to 64B)
+    uint32_t(*shape)[4]; // per layer n,c,h,w
+    Placement* placement;
+} MemoryPlan;
+
 typedef struct {
     Layer* layers;
     size_t num_layers;
+    MemoryPlan plan;
 } Network;
 
 typedef struct {
@@ -762,7 +794,17 @@ static void free_network_outputs(NetworkOutputs* outs) {
     outs->count = 0;
 }
 
+static void free_memory_plan(MemoryPlan* p) {
+    free_aligned(p->arena);
+    free(p->offset);
+    free(p->block_size);
+    free(p->shape);
+    free(p->placement);
+    memset(p, 0, sizeof(*p));
+}
+
 static void free_network(Network* net) {
+    free_memory_plan(&net->plan);
     for (size_t i = 0; i < net->num_layers; ++i) {
         if (net->layers[i].type == LAYER_CONV ||
             net->layers[i].type == LAYER_DEPTHWISE_CONV ||
@@ -845,6 +887,7 @@ static Network load_network(const char* cfg_path, const char* weights_dir) {
     net.num_layers = num_layers;
     net.layers = (Layer*)malloc(num_layers * sizeof(Layer));
     memset(net.layers, 0, num_layers * sizeof(Layer));
+    memset(&net.plan, 0, sizeof(net.plan));
 
     size_t idx = 0;
     while (fgets(line, sizeof(line), f) && idx < num_layers) {
@@ -955,23 +998,156 @@ static Network load_network(const char* cfg_path, const char* weights_dir) {
     return net;
 }
 
-static NetworkOutputs forward_network(const Network* net, const Tensor* input) {
+static bool is_in_place_type(const LayerType t) {
+    return t == LAYER_RESHAPE || t == LAYER_SIGMOID || t == LAYER_RELU || t == LAYER_PRELU ||
+        t == LAYER_FLATTEN || t == LAYER_SUB_SCALAR || t == LAYER_MUL_SCALAR;
+}
+
+static void infer_output_shape(const Layer* l, const uint32_t in[4], uint32_t out[4]) {
+    switch (l->type) {
+    case LAYER_CONV:
+    case LAYER_DEPTHWISE_CONV:
+        out[0] = in[0];
+        out[1] = l->weights.batch;
+        out[2] = (in[2] - l->weights.height + 2 * l->padding) / l->stride + 1;
+        out[3] = (in[3] - l->weights.width + 2 * l->padding) / l->stride + 1;
+        break;
+    case LAYER_MAXPOOL:
+        out[0] = in[0];
+        out[1] = in[1];
+        out[2] = (in[2] - l->kernel_h) / l->stride + 1;
+        out[3] = (in[3] - l->kernel_h) / l->stride + 1;
+        break;
+    case LAYER_RESIZE:
+        out[0] = in[0];
+        out[1] = in[1];
+        out[2] = l->out_h;
+        out[3] = l->out_w;
+        break;
+    case LAYER_TRANSPOSE: // nchw -> nhwc
+        out[0] = in[0];
+        out[1] = in[2];
+        out[2] = in[3];
+        out[3] = in[1];
+        break;
+    case LAYER_RESHAPE:
+        out[0] = l->out_n;
+        out[1] = l->out_c;
+        out[2] = l->out_h;
+        out[3] = l->out_w;
+        break;
+    case LAYER_FLATTEN:
+        out[0] = in[0];
+        out[1] = in[1] * in[2] * in[3];
+        out[2] = out[3] = 1;
+        break;
+    case LAYER_GEMM:
+        out[0] = 1;
+        out[1] = l->weights.batch;
+        out[2] = out[3] = 1;
+        break;
+    default: // add, sigmoid, relu, prelu, sub/mul scalar keep the shape
+        memcpy(out, in, 4 * sizeof(uint32_t));
+        break;
+    }
+}
+
+static size_t shape_elements(const uint32_t s[4]) {
+    return (size_t)s[0] * s[1] * s[2] * s[3];
+}
+
+// Dry run: walk the graph in execution order, simulating allocations and frees (ref_count -> 0 frees a block)
+// with ArenaPlanner, and remember the offset of every layer output. Nothing is computed here.
+static void plan_memory(Network* net, const Tensor* input) {
+    MemoryPlan* p = &net->plan;
+    free_memory_plan(p);
+    const size_t n = net->num_layers;
+    p->offset = (size_t*)malloc(n * sizeof(size_t));
+    p->block_size = (size_t*)malloc(n * sizeof(size_t));
+    p->shape = malloc(n * sizeof(*p->shape));
+    p->placement = (Placement*)malloc(n * sizeof(Placement));
+    int32_t* live_refs = (int32_t*)malloc(n * sizeof(int32_t));
+    if (!p->offset || !p->block_size || !p->shape || !p->placement || !live_refs) {
+        fprintf(stderr, "CRITICAL ERROR: no memory for the memory plan\n");
+        exit(1);
+    }
+    p->input_shape[0] = input->batch;
+    p->input_shape[1] = input->channel;
+    p->input_shape[2] = input->height;
+    p->input_shape[3] = input->width;
+
+    ArenaPlanner planner;
+    arena_planner_init(&planner);
+    for (size_t i = 0; i < n; ++i) live_refs[i] = net->layers[i].ref_count;
+
+    for (size_t i = 0; i < n; ++i) {
+        const Layer* l = &net->layers[i];
+        const uint32_t* in_shape = l->input1_idx == -1 ? p->input_shape : p->shape[l->input1_idx];
+        infer_output_shape(l, in_shape, p->shape[i]);
+
+        if (is_in_place_type(l->type) && l->input1_idx != -1 && net->layers[l->input1_idx].ref_count == 1) {
+            p->placement[i] = PLACE_IN_PLACE;
+            p->offset[i] = p->offset[l->input1_idx];
+            p->block_size[i] = p->block_size[l->input1_idx];
+        }
+        else {
+            p->placement[i] = is_in_place_type(l->type) ? PLACE_COPY_THEN_IN_PLACE : PLACE_NEW_BLOCK;
+            p->block_size[i] = arena_round_up(shape_elements(p->shape[i]));
+            p->offset[i] = arena_plan_alloc(&planner, p->block_size[i]);
+        }
+
+        // output is allocated before inputs are released: an op reads its input while writing the output
+        const int32_t inputs[2] = { l->input1_idx, l->input2_idx };
+        for (int k = 0; k < 2; ++k) {
+            const int32_t idx = inputs[k];
+            if (idx < 0) continue;
+            live_refs[idx]--;
+            const bool block_moved_to_output = k == 0 && p->placement[i] == PLACE_IN_PLACE;
+            if (live_refs[idx] == 0 && !block_moved_to_output) {
+                arena_plan_release(&planner, p->offset[idx], p->block_size[idx]);
+            }
+        }
+    }
+
+    p->arena_floats = planner.peak;
+    p->arena = (float*)allocate_aligned(64, (planner.peak ? planner.peak : 1) * sizeof(float));
+    if (!p->arena) {
+        fprintf(stderr, "CRITICAL ERROR: no memory for the tensor arena\n");
+        exit(1);
+    }
+    p->valid = true;
+    arena_planner_free(&planner);
+    free(live_refs);
+}
+
+static NetworkOutputs forward_network(Network* net, const Tensor* input) {
+    MemoryPlan* plan = &net->plan;
+    if (!plan->valid || plan->input_shape[0] != input->batch || plan->input_shape[1] != input->channel ||
+        plan->input_shape[2] != input->height || plan->input_shape[3] != input->width) {
+        plan_memory(net, input);
+    }
+
     Tensor* outputs = malloc(net->num_layers * sizeof(Tensor));
     if (!outputs) {
         fprintf(stderr, "CRITICAL ERROR: Memory allocation failed for outputs array\n");
         exit(1);
     }
-    // array for dynamic deletion of tensor (it is keeping number of references for each tensor)
-    int32_t* live_refs = (int32_t*)malloc(net->num_layers * sizeof(int32_t));
-    for (size_t k = 0; k < net->num_layers; ++k) {
-        live_refs[k] = net->layers[k].ref_count;
-    }
 
     for (size_t i = 0; i < net->num_layers; ++i) {
         const Layer* layer = &net->layers[i];
+        float* dst = plan->arena + plan->offset[i];
         //check if it is input layer
         Tensor* in1 = layer->input1_idx == -1 ? (Tensor*)input : &outputs[layer->input1_idx];
         const Tensor* in2 = layer->input2_idx != -1 ? &outputs[layer->input2_idx] : nullptr;
+
+        Tensor copy;
+        if (plan->placement[i] == PLACE_COPY_THEN_IN_PLACE) {
+            copy = *in1;
+            copy.data = dst;
+            memcpy(dst, in1->data, shape_elements(plan->shape[i]) * sizeof(float));
+            in1 = &copy;
+        }
+        if (plan->placement[i] == PLACE_NEW_BLOCK) g_next_output_buffer = dst;
 
         switch (layer->type) {
         case LAYER_CONV:
@@ -1021,11 +1197,13 @@ static NetworkOutputs forward_network(const Network* net, const Tensor* input) {
             fprintf(stderr, "CRITICAL ERROR: Unsupported layer type %d at index %zu\n", layer->type, i);
             exit(1);
         }
-        if (layer->input1_idx != -1) {
-            live_refs[layer->input1_idx]--;
-            if (live_refs[layer->input1_idx] == 0) {
-                free_tensor(&outputs[layer->input1_idx]);
-            }
+        g_next_output_buffer = NULL;
+        // ops are written against the planned shapes: catch any mismatch before it corrupts the arena
+        if (outputs[i].data != dst || outputs[i].batch != plan->shape[i][0] ||
+            outputs[i].channel != plan->shape[i][1] || outputs[i].height != plan->shape[i][2] ||
+            outputs[i].width != plan->shape[i][3]) {
+            fprintf(stderr, "CRITICAL ERROR: layer %zu output does not match the memory plan\n", i);
+            exit(1);
         }
     }
     size_t out_count = 0;
@@ -1039,21 +1217,20 @@ static NetworkOutputs forward_network(const Network* net, const Tensor* input) {
     net_out.count = out_count;
     net_out.outputs = (OutputTensor*)malloc(out_count * sizeof(OutputTensor));
 
+    // the arena is reused by the next forward pass, so results are copied out (they are tiny)
     size_t out_idx = 0;
     for (size_t i = 0; i < net->num_layers; ++i) {
         if (net->layers[i].ref_count == 0) {
+            const Tensor* src = &outputs[i];
             strncpy(net_out.outputs[out_idx].name, net->layers[i].out_name, 31);
             net_out.outputs[out_idx].name[31] = '\0';
-            net_out.outputs[out_idx].tensor = outputs[i];
+            net_out.outputs[out_idx].tensor = create_Tensor(src->batch, src->channel, src->height, src->width);
+            memcpy(net_out.outputs[out_idx].tensor.data, src->data, shape_elements(plan->shape[i]) * sizeof(float));
             out_idx++;
-        }
-        else {
-            free_tensor(&outputs[i]);
         }
     }
 
     free(outputs);
-    free(live_refs);
     return net_out;
 }
 
@@ -1541,14 +1718,9 @@ static float cosine_similarity(const float* a, const float* b, const size_t n) {
     return dot;
 }
 
-static bool extract_face_feature(const Network* sface_net, const Tensor* aligned_face, float out_vec[128]) {
-    Tensor input_face = create_Tensor(aligned_face->batch, aligned_face->channel, aligned_face->height,
-        aligned_face->width);
-    const size_t bytes = (size_t)aligned_face->batch * aligned_face->channel * aligned_face->height * aligned_face->
-        width * sizeof(float);
-    memcpy(input_face.data, aligned_face->data, bytes);
-
-    NetworkOutputs sface_outs = forward_network(sface_net, &input_face);
+static bool extract_face_feature(Network* sface_net, const Tensor* aligned_face, float out_vec[128]) {
+    // forward_network does not modify or free its input
+    NetworkOutputs sface_outs = forward_network(sface_net, aligned_face);
     const Tensor* feat_tensor = find_output_tensor(&sface_outs, "fc1");
 
     if (!feat_tensor || (feat_tensor->channel * feat_tensor->batch != 128)) {

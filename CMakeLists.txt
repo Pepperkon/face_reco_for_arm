@@ -28,6 +28,12 @@ target_include_directories(test_conv1x1 PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(test_conv1x1 PRIVATE OpenMP::OpenMP_C m)
 add_test(NAME conv1x1_neon_mock COMMAND test_conv1x1)
 
+# memory arena planner + forward pass inside the arena compared with a plain malloc reference
+add_executable(test_arena tests/test_arena.c)
+target_include_directories(test_arena PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_arena PRIVATE OpenMP::OpenMP_C m)
+add_test(NAME arena COMMAND test_arena)
+
 # channel order and face alignment, once for main.c and once for face_engine.c
 add_executable(test_preprocess tests/test_preprocess.c)
 target_include_directories(test_preprocess PRIVATE ${CMAKE_SOURCE_DIR})

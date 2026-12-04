@@ -225,3 +225,21 @@ YuNet produces predictions across 3 stride levels (strides 8, 16, and 32):
 SFace processes an aligned 112x112 face crop and produces:
 * Output head **`fc1`**: `[1, 128]` float32 tensor normalized with L2 norm to the unit hypersphere.
 * Match criterion: Cosine Similarity >= 0.363.
+
+---
+
+## 📊 Benchmark (`benchmark/bench.py`)
+
+Compares the C engine (`libfacereco`), OpenCV `FaceDetectorYN` + `FaceRecognizerSF` (same ONNX models) and the `face_recognition` package (dlib) end to end: decode → detect → align → 128D embedding. Run every backend in its own process so peak RSS is not mixed:
+
+```bash
+pip install numpy psutil pillow opencv-python face_recognition   # on RPi: dlib takes a long time to build
+python benchmark/bench.py run --backend engine           --images dataset/people --threads 4 --out benchmark/results/engine.json
+python benchmark/bench.py run --backend opencv           --images dataset/people --threads 4 --out benchmark/results/opencv.json
+python benchmark/bench.py run --backend face_recognition --images dataset/people --out benchmark/results/fr.json
+python benchmark/bench.py report "benchmark/results/*.json"
+```
+
+* `dataset/people/<person>/*.jpg`: latency plus accuracy (TPR/FPR/accuracy at each backend's default threshold and threshold-independent AUC over same/different-person pairs). A flat folder gives latency only.
+* Also reported: model load time, peak RSS, images without a detected face and (on Raspberry Pi) `vcgencmd get_throttled`, because throttling or undervoltage invalidates timings.
+* For stable numbers on the RPi use a heatsink/fan, the `performance` CPU governor and `--repeat 10`.
